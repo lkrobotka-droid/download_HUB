@@ -15,7 +15,7 @@ import {
   Star,
   Trash2,
   Upload,
-  Youtube,
+  Video,
 } from 'lucide-react'
 
 const STORAGE_KEY = 'download_hub_state_v1'
@@ -523,7 +523,7 @@ export default function App() {
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Youtube className="h-4 w-4" />
+            <Video className="h-4 w-4" />
             YouTube (MP3 / MP4 / Playlist)
           </button>
           <button
