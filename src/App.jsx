@@ -65,11 +65,20 @@ function makeUniqueFilename(name, usedSet) {
   return candidate
 }
 
+function formatDuration(sec) {
+  if (!sec || Number.isNaN(Number(sec))) return ''
+  const s = Math.floor(Number(sec))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const r = s % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+  return `${m}:${String(r).padStart(2, '0')}`
+}
+
 export default function App() {
   const [saved, setSaved] = useState(loadSavedState)
   const [activeTab, setActiveTab] = useState('docs')
 
-  // Režim běhu (cloud vs local .exe)
   const [envStatus, setEnvStatus] = useState({
     mode: 'cloud',
     youtubeAvailable: false,
@@ -77,7 +86,7 @@ export default function App() {
     ffmpegReady: false,
   })
 
-  // Cílová složka (Browser File System Access API nebo nativní cesta v .exe)
+  // Cílová složka
   const [dirHandle, setDirHandle] = useState(null)
   const [localFolderPath, setLocalFolderPath] = useState('')
   const supportsFsApi = typeof window !== 'undefined' && 'showDirectoryPicker' in window
@@ -92,18 +101,40 @@ export default function App() {
   const [searchFilter, setSearchFilter] = useState('')
   const [extFilter, setExtFilter] = useState('all')
   const [hideDownloaded, setHideDownloaded] = useState(false)
-
-  // Průběh stahování dokumentů
   const [downloading, setDownloading] = useState(false)
   const [progress, setProgress] = useState({ done: 0, total: 0, current: '' })
   const [logs, setLogs] = useState([])
   const stopFlagRef = useRef(false)
 
-  // YouTube (připraveno pro Fázi 3)
+  // FFmpeg instalátor (lokální .exe režim)
+  const [ffmpegInstall, setFfmpegInstall] = useState({
+    installing: false,
+    percent: 0,
+    message: '',
+    error: '',
+  })
+
+  // YouTube (lokální .exe režim)
   const [ytUrl, setYtUrl] = useState('')
-  const [ytMode, setYtMode] = useState('audio') // audio | video
-  const [ytQuality, setYtQuality] = useState('1080') // 720 | 1080 | best
-  const [ytLog, setYtLog] = useState('')
+  const [ytMode, setYtMode] = useState('audio')
+  const [ytQuality, setYtQuality] = useState('1080')
+  const [ytLoadingInfo, setYtLoadingInfo] = useState(false)
+  const [ytError, setYtError] = useState('')
+  const [ytInfo, setYtInfo] = useState(null)
+  const [ytSelected, setYtSelected] = useState(new Set())
+  const [ytCreateSubfolder, setYtCreateSubfolder] = useState(true)
+  const [ytStatus, setYtStatus] = useState({
+    running: false,
+    done: 0,
+    total: 0,
+    currentTitle: '',
+    percent: 0,
+    speed: '',
+    eta: '',
+    status: 'Připraveno',
+    logs: [],
+  })
+  const recordedYtUrlsRef = useRef(new Set())
 
   const importInputRef = useRef(null)
 
@@ -121,18 +152,68 @@ export default function App() {
       .then((data) => {
         if (data && data.mode) setEnvStatus(data)
       })
-      .catch(() => {
-        // ponecháme výchozí cloud režim
-      })
+      .catch(() => {})
   }, [])
+
+  // Polling stavu instalace FFmpeg
+  useEffect(() => {
+    if (!ffmpegInstall.installing) return
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/ffmpeg/status')
+        if (!res.ok) return
+        const data = await res.json()
+        setFfmpegInstall({
+          installing: Boolean(data.installing),
+          percent: data.percent || 0,
+          message: data.message || '',
+          error: data.error || '',
+        })
+        if (data.ffmpegReady) {
+          setEnvStatus((prev) => ({ ...prev, ffmpegReady: true }))
+        }
+      } catch {
+        // pokračujeme
+      }
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [ffmpegInstall.installing])
+
+  // Polling průběhu YouTube stahování
+  useEffect(() => {
+    if (!ytStatus.running) return
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/youtube/status')
+        if (!res.ok) return
+        const data = await res.json()
+        setYtStatus(data)
+
+        if (Array.isArray(data.completedItems) && data.completedItems.length > 0) {
+          const fresh = data.completedItems.filter((it) => !recordedYtUrlsRef.current.has(it.url))
+          if (fresh.length > 0) {
+            fresh.forEach((it) => recordedYtUrlsRef.current.add(it.url))
+            setSaved((prev) => ({
+              ...prev,
+              downloadedUrls: Array.from(
+                new Set([...prev.downloadedUrls, ...fresh.map((f) => f.url)])
+              ),
+              history: [...fresh.reverse(), ...prev.history].slice(0, 300),
+            }))
+          }
+        }
+      } catch {
+        // pokračujeme
+      }
+    }, 700)
+    return () => clearInterval(timer)
+  }, [ytStatus.running])
 
   const downloadedSet = useMemo(() => new Set(saved.downloadedUrls), [saved.downloadedUrls])
 
   const availableExts = useMemo(() => {
     const counts = {}
-    for (const d of docs) {
-      counts[d.ext] = (counts[d.ext] || 0) + 1
-    }
+    for (const d of docs) counts[d.ext] = (counts[d.ext] || 0) + 1
     return Object.entries(counts).sort((a, b) => b[1] - a[1])
   }, [docs])
 
@@ -141,10 +222,7 @@ export default function App() {
     return docs.filter((item) => {
       if (extFilter !== 'all' && item.ext !== extFilter) return false
       if (hideDownloaded && downloadedSet.has(item.url)) return false
-      if (q) {
-        const hay = `${item.title} ${item.filename}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
+      if (q && !`${item.title} ${item.filename}`.toLowerCase().includes(q)) return false
       return true
     })
   }, [docs, extFilter, hideDownloaded, downloadedSet, searchFilter])
@@ -172,7 +250,9 @@ export default function App() {
     }
 
     if (!supportsFsApi) {
-      alert('Tento prohlížeč nepodporuje přímý zápis do složky. Soubory se automaticky zabalí do ZIPu. Pro přímý zápis na HDD použij Chrome nebo Edge.')
+      alert(
+        'Tento prohlížeč nepodporuje přímý zápis do složky. Soubory se automaticky zabalí do ZIPu. Pro přímý zápis na HDD použij Chrome nebo Edge.'
+      )
       return
     }
 
@@ -204,7 +284,7 @@ export default function App() {
         body: JSON.stringify({ url: cleanUrl }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`)
 
       setScanMeta({ title: data.pageTitle, url: data.sourceUrl, count: data.count })
       setDocs(data.items || [])
@@ -245,8 +325,7 @@ export default function App() {
 
   function addBookmark() {
     const cleanUrl = pageUrl.trim()
-    if (!cleanUrl) return
-    if (saved.bookmarks.some((b) => b.url === cleanUrl)) return
+    if (!cleanUrl || saved.bookmarks.some((b) => b.url === cleanUrl)) return
     const label = scanMeta?.title || cleanUrl.replace(/^https?:\/\//, '').slice(0, 45)
     setSaved((prev) => ({
       ...prev,
@@ -264,6 +343,11 @@ export default function App() {
   async function handleDownloadSelected() {
     const queue = filteredDocs.filter((d) => selectedUrls.has(d.url))
     if (queue.length === 0) return
+
+    if (envStatus.nativeFolderPicker && !localFolderPath) {
+      alert('Nejprve nahoře klikni na "Vybrat složku" a zvol místo na PC nebo externím HDD.')
+      return
+    }
 
     setDownloading(true)
     stopFlagRef.current = false
@@ -293,8 +377,7 @@ export default function App() {
       setProgress({ done: i, total: queue.length, current: uniqueName })
 
       try {
-        if (envStatus.nativeFolderPicker && localFolderPath) {
-          // Lokální .exe režim (Fáze 3)
+        if (envStatus.nativeFolderPicker) {
           const res = await fetch('/api/docs/save-local', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -306,10 +389,9 @@ export default function App() {
           })
           if (!res.ok) {
             const errData = await res.json().catch(() => ({}))
-            throw new Error(errData.error || `HTTP ${res.status}`)
+            throw new Error(errData.detail || errData.error || `HTTP ${res.status}`)
           }
         } else {
-          // Online režim přes Vercel proxy
           const res = await fetch(`/api/docs/download?url=${encodeURIComponent(item.url)}`)
           if (!res.ok) {
             if (res.status === 413) {
@@ -317,9 +399,7 @@ export default function App() {
             }
             throw new Error(`HTTP ${res.status}`)
           }
-
           const blob = await res.blob()
-
           if (dirHandle) {
             const fileHandle = await dirHandle.getFileHandle(uniqueName, { create: true })
             const writable = await fileHandle.createWritable()
@@ -362,14 +442,93 @@ export default function App() {
     }
 
     if (newlyDownloaded.length > 0) {
-      setSaved((prev) => {
-        const mergedUrls = Array.from(new Set([...prev.downloadedUrls, ...newlyDownloaded]))
-        const mergedHistory = [...newHistoryItems, ...prev.history].slice(0, 300)
-        return { ...prev, downloadedUrls: mergedUrls, history: mergedHistory }
-      })
+      setSaved((prev) => ({
+        ...prev,
+        downloadedUrls: Array.from(new Set([...prev.downloadedUrls, ...newlyDownloaded])),
+        history: [...newHistoryItems, ...prev.history].slice(0, 300),
+      }))
     }
 
     setDownloading(false)
+  }
+
+  // --- YouTube funkce (lokální .exe režim) ---
+  async function handleInstallFfmpeg() {
+    setFfmpegInstall({ installing: true, percent: 2, message: 'Spouštím stahování FFmpeg...', error: '' })
+    try {
+      await fetch('/api/ffmpeg/install', { method: 'POST' })
+    } catch (err) {
+      setFfmpegInstall({ installing: false, percent: 0, message: '', error: err.message })
+    }
+  }
+
+  async function handleYtAnalyze(e) {
+    e?.preventDefault()
+    const clean = ytUrl.trim()
+    if (!clean) return
+
+    setYtLoadingInfo(true)
+    setYtError('')
+    setYtInfo(null)
+    setYtSelected(new Set())
+
+    try {
+      const res = await fetch('/api/youtube/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: clean }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`)
+
+      setYtInfo(data)
+      setYtSelected(new Set((data.items || []).map((i) => i.url)))
+    } catch (err) {
+      setYtError(err.message)
+    } finally {
+      setYtLoadingInfo(false)
+    }
+  }
+
+  async function handleYtStartDownload() {
+    if (!localFolderPath) {
+      alert('Nejprve nahoře klikni na "Vybrat složku" na PC nebo externím HDD.')
+      return
+    }
+    const urlsToDownload = ytInfo
+      ? ytInfo.items.filter((i) => ytSelected.has(i.url)).map((i) => i.url)
+      : ytUrl.trim()
+        ? [ytUrl.trim()]
+        : []
+
+    if (urlsToDownload.length === 0) return
+
+    setYtError('')
+    recordedYtUrlsRef.current = new Set()
+
+    try {
+      const res = await fetch('/api/youtube/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls: urlsToDownload,
+          folder: localFolderPath,
+          mode: ytMode,
+          quality: ytQuality,
+          playlistSubfolder: ytInfo?.isPlaylist && ytCreateSubfolder ? ytInfo.title : null,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`)
+
+      setYtStatus((prev) => ({ ...prev, running: true, status: 'Startuji...' }))
+    } catch (err) {
+      setYtError(err.message)
+    }
+  }
+
+  async function handleYtStop() {
+    await fetch('/api/youtube/stop', { method: 'POST' }).catch(() => {})
   }
 
   function handleExportJson() {
@@ -413,7 +572,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Horní lišta */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-3">
@@ -440,7 +598,6 @@ export default function App() {
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-                title="Stáhnout přenosnou Windows verzi pro YouTube a velké soubory"
               >
                 <MonitorDown className="h-4 w-4" />
                 Windows .exe (pro YouTube)
@@ -472,7 +629,7 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-6xl space-y-5 px-4 py-6">
-        {/* Panel pro výběr cílové složky */}
+        {/* Výběr složky */}
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex items-center gap-3">
             <FolderOpen className="h-5 w-5 text-amber-400" />
@@ -539,12 +696,12 @@ export default function App() {
           </button>
         </div>
 
-        {/* ZÁLOŽKA 1: DOKUMENTY Z WEBU */}
+        {/* ZÁLOŽKA 1: DOKUMENTY */}
         {activeTab === 'docs' && (
           <div className="space-y-4">
             <form
               onSubmit={handleScan}
-              className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3"
+              className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4"
             >
               <label className="block text-xs font-medium uppercase tracking-wide text-slate-400">
                 Adresa stránky s hypertextovými odkazy na dokumenty
@@ -576,7 +733,6 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Oblíbené stránky */}
               {saved.bookmarks.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <span className="text-xs text-slate-500">Oblíbené:</span>
@@ -596,7 +752,6 @@ export default function App() {
                         type="button"
                         onClick={() => removeBookmark(b.url)}
                         className="ml-1 text-slate-500 hover:text-red-400"
-                        title="Odebrat"
                       >
                         ×
                       </button>
@@ -612,9 +767,8 @@ export default function App() {
               )}
             </form>
 
-            {/* Nalezené dokumenty */}
             {docs.length > 0 && (
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-4">
+              <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold">{scanMeta?.title}</h2>
@@ -633,7 +787,10 @@ export default function App() {
                         step={100}
                         value={saved.delayMs}
                         onChange={(e) =>
-                          setSaved((prev) => ({ ...prev, delayMs: Math.max(0, Number(e.target.value) || 0) }))
+                          setSaved((prev) => ({
+                            ...prev,
+                            delayMs: Math.max(0, Number(e.target.value) || 0),
+                          }))
                         }
                         className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
                       />
@@ -662,7 +819,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Progress bar */}
                 {downloading && (
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs text-slate-300">
@@ -682,7 +838,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Filtry */}
                 <div className="flex flex-wrap items-center gap-2 border-y border-slate-800 py-3">
                   <input
                     type="text"
@@ -735,11 +890,9 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Seznam odkazů */}
-                <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-800/70">
+                <div className="max-h-[420px] divide-y divide-slate-800/70 overflow-y-auto">
                   {filteredDocs.map((item) => {
                     const isDone = downloadedSet.has(item.url)
-                    const isChecked = selectedUrls.has(item.url)
                     return (
                       <label
                         key={item.url}
@@ -747,7 +900,7 @@ export default function App() {
                       >
                         <input
                           type="checkbox"
-                          checked={isChecked}
+                          checked={selectedUrls.has(item.url)}
                           onChange={() => toggleOne(item.url)}
                           className="h-4 w-4 rounded border-slate-600"
                         />
@@ -770,7 +923,6 @@ export default function App() {
                           rel="noreferrer"
                           onClick={(e) => e.stopPropagation()}
                           className="text-slate-500 hover:text-slate-200"
-                          title="Otevřít originální odkaz"
                         >
                           <ExternalLink className="h-4 w-4" />
                         </a>
@@ -781,7 +933,6 @@ export default function App() {
               </section>
             )}
 
-            {/* Log průběhu */}
             {logs.length > 0 && (
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-4">
                 <div className="mb-2 flex items-center justify-between">
@@ -795,7 +946,7 @@ export default function App() {
                     Vyčistit log
                   </button>
                 </div>
-                <div className="max-h-40 overflow-y-auto space-y-1 font-mono text-xs">
+                <div className="max-h-40 space-y-1 overflow-y-auto font-mono text-xs">
                   {logs.map((entry, idx) => (
                     <div
                       key={idx}
@@ -820,17 +971,17 @@ export default function App() {
 
         {/* ZÁLOŽKA 2: YOUTUBE */}
         {activeTab === 'youtube' && (
-          <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+          <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-5">
             {!envStatus.youtubeAvailable ? (
-              <div className="rounded-xl border border-amber-800/60 bg-amber-950/30 p-5 space-y-3">
+              <div className="space-y-3 rounded-xl border border-amber-800/60 bg-amber-950/30 p-5">
                 <h2 className="text-base font-semibold text-amber-300">
                   YouTube stahovač vyžaduje lokální Windows verzi (.exe)
                 </h2>
                 <p className="text-sm text-slate-300">
                   Online verze na webu slouží pro okamžité stahování dokumentů bez instalace. Pro
                   stahování YouTube audia (MP3 192 kbps), videí (MP4) a celých playlistů spusť
-                  přenosný soubor <strong>StudyHub.exe</strong> — otevře se ti stejné rozhraní,
-                  kde bude tato záložka plně aktivní.
+                  přenosný soubor <strong>StudyHub.exe</strong> — otevře se ti toto stejné rozhraní
+                  s plně funkčním YouTube motorem.
                 </p>
                 <a
                   href={RELEASES_URL}
@@ -839,60 +990,263 @@ export default function App() {
                   className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500"
                 >
                   <MonitorDown className="h-4 w-4" />
-                  Přejít na stažení Windows .exe (doplníme ve Fázi 3)
+                  Stáhnout StudyHub.exe pro Windows
                 </a>
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="space-y-2">
+              <>
+                {/* Kontrola FFmpeg */}
+                {!envStatus.ffmpegReady && (
+                  <div className="space-y-3 rounded-xl border border-amber-800 bg-amber-950/40 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-amber-300">
+                          Jednorázová příprava: chybí FFmpeg
+                        </h3>
+                        <p className="text-xs text-slate-300">
+                          FFmpeg slouží pro převod do MP3 a spojování HD videa. Uloží se do složky{' '}
+                          <code>bin/</code> vedle <code>StudyHub.exe</code> (ideálně rovnou na tvůj
+                          externí HDD).
+                        </p>
+                      </div>
+                      <button
+                        onClick={handleInstallFfmpeg}
+                        disabled={ffmpegInstall.installing}
+                        className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                      >
+                        {ffmpegInstall.installing ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
+                        {ffmpegInstall.installing ? 'Stahuji FFmpeg...' : 'Stáhnout FFmpeg automaticky'}
+                      </button>
+                    </div>
+                    {ffmpegInstall.installing && (
+                      <div className="space-y-1">
+                        <div className="text-xs text-amber-200">{ffmpegInstall.message}</div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className="h-full bg-amber-400 transition-all"
+                            style={{ width: `${ffmpegInstall.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {ffmpegInstall.error && (
+                      <div className="text-xs text-red-400">{ffmpegInstall.error}</div>
+                    )}
+                  </div>
+                )}
+
+                {/* Formulář YouTube */}
+                <form onSubmit={handleYtAnalyze} className="space-y-3">
                   <label className="block text-xs font-medium uppercase tracking-wide text-slate-400">
-                    YouTube URL (video nebo playlist)
+                    YouTube URL (jedno video nebo celý playlist)
                   </label>
-                  <input
-                    type="url"
-                    value={ytUrl}
-                    onChange={(e) => setYtUrl(e.target.value)}
-                    placeholder="https://www.youtube.com/watch?v=... nebo odkaz na playlist"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-3">
-                  <select
-                    value={ytMode}
-                    onChange={(e) => setYtMode(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
-                  >
-                    <option value="audio">Pouze audio – MP3 (192 kbps)</option>
-                    <option value="video">Video – MP4</option>
-                  </select>
-                  {ytMode === 'video' && (
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="url"
+                      required
+                      value={ytUrl}
+                      onChange={(e) => setYtUrl(e.target.value)}
+                      placeholder="https://www.youtube.com/watch?v=... nebo odkaz na playlist"
+                      className="min-w-[260px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-red-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={ytLoadingInfo || ytStatus.running}
+                      className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+                    >
+                      {ytLoadingInfo ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Search className="h-4 w-4" />
+                      )}
+                      Načíst náhled
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
                     <select
-                      value={ytQuality}
-                      onChange={(e) => setYtQuality(e.target.value)}
+                      value={ytMode}
+                      onChange={(e) => setYtMode(e.target.value)}
                       className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
                     >
-                      <option value="720">720p</option>
-                      <option value="1080">1080p</option>
-                      <option value="best">Nejlepší dostupná</option>
+                      <option value="audio">Pouze audio – MP3 (192 kbps)</option>
+                      <option value="video">Video – MP4</option>
                     </select>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setYtLog('Připojíme v dalším kroku (Fáze 3).')}
-                    className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500"
-                  >
-                    Stáhnout
-                  </button>
-                </div>
-                {ytLog && <p className="text-xs text-slate-400">{ytLog}</p>}
-              </div>
+
+                    {ytMode === 'video' && (
+                      <select
+                        value={ytQuality}
+                        onChange={(e) => setYtQuality(e.target.value)}
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                      >
+                        <option value="720">720p</option>
+                        <option value="1080">1080p</option>
+                        <option value="best">Nejlepší dostupná</option>
+                      </select>
+                    )}
+
+                    {ytInfo?.isPlaylist && (
+                      <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={ytCreateSubfolder}
+                          onChange={(e) => setYtCreateSubfolder(e.target.checked)}
+                        />
+                        Vytvořit podsložku podle názvu playlistu
+                      </label>
+                    )}
+
+                    <div className="ml-auto flex items-center gap-2">
+                      {!ytStatus.running ? (
+                        <button
+                          type="button"
+                          onClick={handleYtStartDownload}
+                          disabled={!envStatus.ffmpegReady || (!ytInfo && !ytUrl.trim())}
+                          className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                        >
+                          <FileDown className="h-4 w-4" />
+                          {ytInfo
+                            ? `Stáhnout vybrané (${ytSelected.size})`
+                            : 'Stáhnout rovnou'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleYtStop}
+                          className="inline-flex items-center gap-2 rounded-lg bg-slate-700 px-4 py-2 text-sm font-medium text-white hover:bg-slate-600"
+                        >
+                          <Square className="h-4 w-4" />
+                          Zastavit
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </form>
+
+                {ytError && (
+                  <div className="rounded-lg border border-red-900 bg-red-950/60 p-3 text-sm text-red-300">
+                    {ytError}
+                  </div>
+                )}
+
+                {/* Průběh stahování YouTube */}
+                {(ytStatus.running || ytStatus.total > 0) && (
+                  <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                    <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-300">
+                      <span className="truncate font-medium">
+                        {ytStatus.currentTitle || ytStatus.status}
+                      </span>
+                      <span>
+                        {ytStatus.done} / {ytStatus.total}
+                        {ytStatus.speed ? ` · ${ytStatus.speed}` : ''}
+                        {ytStatus.eta ? ` · zbývá ${ytStatus.eta}` : ''}
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full bg-red-500 transition-all"
+                        style={{ width: `${ytStatus.percent || 0}%` }}
+                      />
+                    </div>
+                    <div className="text-xs text-slate-400">{ytStatus.status}</div>
+                  </div>
+                )}
+
+                {/* Náhled položek playlistu / videa */}
+                {ytInfo && ytInfo.items?.length > 0 && (
+                  <div className="space-y-2 border-t border-slate-800 pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold">{ytInfo.title}</div>
+                        <div className="text-xs text-slate-400">
+                          Položek: {ytInfo.items.length} · Vybráno: {ytSelected.size}
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setYtSelected(new Set(ytInfo.items.map((i) => i.url)))}
+                          className="rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+                        >
+                          Vybrat vše
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setYtSelected(new Set())}
+                          className="rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+                        >
+                          Zrušit výběr
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-80 divide-y divide-slate-800/70 overflow-y-auto">
+                      {ytInfo.items.map((item, idx) => (
+                        <label
+                          key={item.url}
+                          className="flex cursor-pointer items-center gap-3 px-2 py-2 text-sm hover:bg-slate-800/50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={ytSelected.has(item.url)}
+                            onChange={() => {
+                              setYtSelected((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(item.url)) next.delete(item.url)
+                                else next.add(item.url)
+                                return next
+                              })
+                            }}
+                          />
+                          <span className="w-7 text-xs text-slate-500">{idx + 1}.</span>
+                          <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                          {item.duration && (
+                            <span className="text-xs text-slate-500">
+                              {formatDuration(item.duration)}
+                            </span>
+                          )}
+                          {downloadedSet.has(item.url) && (
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                          )}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Log YouTube */}
+                {ytStatus.logs?.length > 0 && (
+                  <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs">
+                    {ytStatus.logs.map((entry, idx) => (
+                      <div
+                        key={idx}
+                        className={
+                          entry.type === 'error'
+                            ? 'text-red-400'
+                            : entry.type === 'success'
+                              ? 'text-emerald-400'
+                              : entry.type === 'warn'
+                                ? 'text-amber-400'
+                                : 'text-slate-300'
+                        }
+                      >
+                        <span className="text-slate-500">[{entry.time}]</span> {entry.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </section>
         )}
 
         {/* ZÁLOŽKA 3: HISTORIE */}
         {activeTab === 'history' && (
-          <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
+          <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold">Stažené položky v paměti prohlížeče</h2>
               {saved.history.length > 0 && (
@@ -913,9 +1267,12 @@ export default function App() {
             {saved.history.length === 0 ? (
               <p className="text-sm text-slate-400">Zatím tu nejsou žádné stažené soubory.</p>
             ) : (
-              <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-800">
+              <div className="max-h-[420px] divide-y divide-slate-800 overflow-y-auto">
                 {saved.history.map((h, idx) => (
-                  <div key={`${h.url}-${idx}`} className="flex items-center justify-between gap-3 py-2 text-sm">
+                  <div
+                    key={`${h.url}-${idx}`}
+                    className="flex items-center justify-between gap-3 py-2 text-sm"
+                  >
                     <div className="min-w-0">
                       <div className="truncate font-medium text-slate-200">{h.filename}</div>
                       <div className="truncate text-xs text-slate-500">{h.url}</div>
