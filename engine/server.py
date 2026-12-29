@@ -176,10 +176,17 @@ yt_state = {
 }
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
 def yt_log(text: str, kind: str = "info"):
     ts = time.strftime("%H:%M:%S")
     with yt_lock:
-        yt_state["logs"].insert(0, {"time": ts, "text": text, "type": kind})
+        yt_state["logs"].insert(0, {"time": ts, "text": strip_ansi(text), "type": kind})
         yt_state["logs"] = yt_state["logs"][:200]
 
 
@@ -212,6 +219,13 @@ def run_youtube_job(
         )
 
     yt_log(f"Spouštím stahování ({len(urls)} položek) do: {target_dir}", "info")
+
+    # Záložní profily klientů pro obejití YouTube HTTP 403 Forbidden
+    client_profiles = [
+        ("android_vr/tv", {"youtube": {"player_client": ["android_vr", "tv"]}}),
+        ("ios/android", {"youtube": {"player_client": ["ios", "android"]}}),
+        ("výchozí web", {}),
+    ]
 
     for idx, item_url in enumerate(urls):
         if yt_stop_event.is_set():
@@ -254,7 +268,7 @@ def run_youtube_job(
                     yt_state["percent"] = 100.0
                     yt_state["status"] = "Zpracovávám přes FFmpeg..."
 
-        ydl_opts = {
+        base_opts = {
             "outtmpl": str(target_dir / "%(title)s.%(ext)s"),
             "progress_hooks": [progress_hook],
             "nocolor": True,
@@ -262,21 +276,22 @@ def run_youtube_job(
             "ignoreerrors": False,
             "quiet": True,
             "no_warnings": True,
+            "retries": 5,
+            "fragment_retries": 5,
+            "concurrent_fragments": 1,
         }
 
         if ffmpeg_dir:
-            ydl_opts["ffmpeg_location"] = ffmpeg_dir
+            base_opts["ffmpeg_location"] = ffmpeg_dir
 
         if mode == "audio":
-            ydl_opts["format"] = "bestaudio/best"
-            ydl_opts["writethumbnail"] = True
-            ydl_opts["postprocessors"] = [
+            base_opts["format"] = "bestaudio/best"
+            base_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
                     "preferredquality": "192",
                 },
-                {"key": "EmbedThumbnail"},
                 {"key": "FFmpegMetadata"},
             ]
         else:
@@ -286,32 +301,57 @@ def run_youtube_job(
                 fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
             else:
                 fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-            ydl_opts["format"] = fmt
-            ydl_opts["merge_output_format"] = "mp4"
+            base_opts["format"] = fmt
+            base_opts["merge_output_format"] = "mp4"
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(item_url, download=True)
-                title = (info or {}).get("title") or item_url
-            yt_log(f"Staženo: {title}", "success")
-            with yt_lock:
-                yt_state["completedItems"].append(
-                    {
-                        "title": title,
-                        "filename": f"{title}.{'mp3' if mode == 'audio' else 'mp4'}",
-                        "url": item_url,
-                        "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                        "kind": f"youtube-{mode}",
-                    }
-                )
-        except DownloadCancelled:
-            yt_log("Aktuální stahování přerušeno.", "warn")
-            break
-        except Exception as exc:
-            yt_log(f"Chyba u {item_url}: {str(exc)[-220:]}", "error")
+        succeeded = False
+        last_error = ""
+
+        for profile_idx, (profile_name, extractor_args) in enumerate(client_profiles):
+            if yt_stop_event.is_set():
+                break
+
+            ydl_opts = dict(base_opts)
+            if extractor_args:
+                ydl_opts["extractor_args"] = extractor_args
+
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(item_url, download=True)
+                    title = (info or {}).get("title") or item_url
+
+                yt_log(f"Staženo ({profile_name}): {title}", "success")
+                with yt_lock:
+                    yt_state["completedItems"].append(
+                        {
+                            "title": title,
+                            "filename": f"{title}.{'mp3' if mode == 'audio' else 'mp4'}",
+                            "url": item_url,
+                            "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "kind": f"youtube-{mode}",
+                        }
+                    )
+                succeeded = True
+                break
+            except DownloadCancelled:
+                yt_log("Aktuální stahování přerušeno.", "warn")
+                break
+            except Exception as exc:
+                last_error = strip_ansi(str(exc))
+                if "403" in last_error and profile_idx < len(client_profiles) - 1:
+                    yt_log(f"HTTP 403 u profilu {profile_name}, zkouším záložní profil...", "warn")
+                    continue
+                break
+
+        if not succeeded and not yt_stop_event.is_set():
+            yt_log(f"Chyba u {item_url}: {last_error[-220:]}", "error")
 
         with yt_lock:
             yt_state["done"] = idx + 1
+
+        # Krátká pauza mezi položkami playlistu snižuje riziko blokace od YouTube
+        if idx < len(urls) - 1 and not yt_stop_event.is_set():
+            yt_stop_event.wait(2.0)
 
     with yt_lock:
         yt_state["running"] = False
