@@ -177,6 +177,7 @@ yt_state = {
 
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+DENO_WIN_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 
 
 def strip_ansi(text: str) -> str:
@@ -188,6 +189,53 @@ def yt_log(text: str, kind: str = "info"):
     with yt_lock:
         yt_state["logs"].insert(0, {"time": ts, "text": strip_ansi(text), "type": kind})
         yt_state["logs"] = yt_state["logs"][:200]
+
+
+def ensure_bin_in_path():
+    bin_dir = str(get_app_dir() / "bin")
+    current_path = os.environ.get("PATH", "")
+    if bin_dir not in current_path.split(os.pathsep):
+        os.environ["PATH"] = bin_dir + os.pathsep + current_path
+
+
+def ensure_deno():
+    ensure_bin_in_path()
+    if shutil.which("deno") or (get_app_dir() / "bin" / "deno.exe").exists():
+        return True
+
+    yt_log("Jednorázová příprava: stahuji JS modul (Deno) pro YouTube...", "info")
+    bin_dir = get_app_dir() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    tmp_zip = Path(tempfile.gettempdir()) / "studyhub_deno.zip"
+
+    try:
+        with requests.get(DENO_WIN_URL, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(tmp_zip, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            for member in zf.namelist():
+                if os.path.basename(member).lower() == "deno.exe":
+                    with zf.open(member) as src, open(bin_dir / "deno.exe", "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    ensure_bin_in_path()
+                    yt_log("JS modul (Deno) je připraven.", "success")
+                    return True
+
+        yt_log("Upozornění: deno.exe nebyl v archivu nalezen.", "warn")
+        return False
+    except Exception as exc:
+        yt_log(f"Upozornění: stažení Deno selhalo ({exc}), pokračuji bez něj.", "warn")
+        return False
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
 
 
 def run_youtube_job(
@@ -214,17 +262,19 @@ def run_youtube_job(
             percent=0.0,
             speed="",
             eta="",
-            status="Startuji stahování...",
+            status="Připravuji stahování...",
             completedItems=[],
         )
 
+    ensure_deno()
     yt_log(f"Spouštím stahování ({len(urls)} položek) do: {target_dir}", "info")
 
-    # Záložní profily klientů pro obejití YouTube HTTP 403 Forbidden
+    # Výchozí klient (s Deno JS řešičem) první, poté záložní profily
     client_profiles = [
-        ("android_vr/tv", {"youtube": {"player_client": ["android_vr", "tv"]}}),
-        ("ios/android", {"youtube": {"player_client": ["ios", "android"]}}),
-        ("výchozí web", {}),
+        ("výchozí", {}),
+        ("web/tv", {"youtube": {"player_client": ["web", "tv"]}}),
+        ("android_vr", {"youtube": {"player_client": ["android_vr"]}}),
+        ("mweb", {"youtube": {"player_client": ["mweb"]}}),
     ]
 
     for idx, item_url in enumerate(urls):
@@ -338,8 +388,12 @@ def run_youtube_job(
                 break
             except Exception as exc:
                 last_error = strip_ansi(str(exc))
-                if "403" in last_error and profile_idx < len(client_profiles) - 1:
-                    yt_log(f"HTTP 403 u profilu {profile_name}, zkouším záložní profil...", "warn")
+                if profile_idx < len(client_profiles) - 1:
+                    reason = "HTTP 403" if "403" in last_error else "formát/klient"
+                    yt_log(
+                        f"Profil {profile_name} selhal ({reason}), zkouším záložní profil...",
+                        "warn",
+                    )
                     continue
                 break
 
@@ -349,7 +403,6 @@ def run_youtube_job(
         with yt_lock:
             yt_state["done"] = idx + 1
 
-        # Krátká pauza mezi položkami playlistu snižuje riziko blokace od YouTube
         if idx < len(urls) - 1 and not yt_stop_event.is_set():
             yt_stop_event.wait(2.0)
 
