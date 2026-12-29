@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.vercel/
+.env
+.venv/
+engine/__pycache__/
+engine/build/
+engine/dist/
+engine/*.spec
+ffmpeg.exe
+ffprobe.exe
